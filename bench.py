@@ -1474,6 +1474,10 @@ def bench_model(api, model, machine, parallel_n, ssh_host, submit, os_kind="linu
     # The ladder: every rung the window allows. A rung that does not fit is
     # skipped, not refused - the window is a config fact, not a fit verdict.
     ctx = cfg.get("ctx") or 0
+    # Streams no more than the server has slots: a one-slot server takes 4 requests in turn, and a row
+    # named x4 would read as concurrency it never had (Cheyenne's Strata, --parallel 1, 2026-11-28).
+    if cfg.get("parallel"):
+        parallel_n = min(parallel_n, int(cfg["parallel"]))
     rungs = [k for k in depths if not ctx or k * 1000 + TG_TOKENS + 512 <= ctx]
     top = rungs[-1] if rungs else None
     # A rung that crashes the server ends the ladder: every later prompt would go
