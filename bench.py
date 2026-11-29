@@ -1480,6 +1480,9 @@ def bench_model(api, model, machine, parallel_n, ssh_host, submit, os_kind="linu
     # to a dead or reloading server and fail with no cause of its own (the matrix
     # shows those rungs as "not reached"). The 4-stream step is skipped too.
     crashed = False
+    # How far the chars-per-token cut ran hot on this model's tokenizer, from the rungs served so far
+    # (Qwen3.8 Flash Next: +5%, so a 256k aim of 260,992 sent 273,778 tokens and was refused, 2026-11-28).
+    hot = 1.0
     for k in rungs:
         scen = f"{k}k"
         # The top rung of a window aims UNDER it: the chars-per-token cut runs
@@ -1488,6 +1491,8 @@ def bench_model(api, model, machine, parallel_n, ssh_host, submit, os_kind="linu
         target = min(k * 1000, ctx - TG_TOKENS - 1024) if ctx else k * 1000
         if vllm:
             target = vllm_fit(api, model, ladder_prompt, target / 1000, ctx) * 1000
+        elif ctx and k == top and hot > 1.0:
+            target = int(target / hot)   # the top rung only: the lower rungs keep the sizes the ledger has
         prompt = ladder_prompt(target / 1000)
         # Watts on every rung; disk and the Windows paging tell on the deepest
         # rung only, where paging shows.
@@ -1522,6 +1527,8 @@ def bench_model(api, model, machine, parallel_n, ssh_host, submit, os_kind="linu
         if res["output_tokens"] < 2:
             print(f"  {scen}: dropped (output_tokens={res['output_tokens']})")
             continue
+        if res.get("prompt_tokens") and target:
+            hot = max(hot, res["prompt_tokens"] / target)
         note = f"{res['prompt_tokens']:,}-token prompt, tg{TG_TOKENS}"
         if res.get("cache_n"):
             note += f", cache_n={res['cache_n']}"   # should be 0: a cached rung is not cold
