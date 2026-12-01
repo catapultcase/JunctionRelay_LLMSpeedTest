@@ -293,7 +293,8 @@ def running_name(serving_id):
     if not t:
         return None
     if serving_id not in _RUNNING:
-        repo = config_vllm(t, serving_id).get("source_repo")
+        # dsgb10 runs its own per-rank files cut from one checkpoint: the target entry names it
+        repo = t.get("source_repo") if t.get("engine") == "dsgb10" else config_vllm(t, serving_id).get("source_repo")
         if not repo:
             raise RuntimeError(f"{serving_id} is an alias and its launch names no weights: the model running is unknown")
         _RUNNING[serving_id] = catalog_name(repo.split("/")[-1])
@@ -591,6 +592,106 @@ def run_vllm(api, model, make_prompts, max_tokens, timeout=REQUEST_TIMEOUT, trie
                  "cache_n": (u.get("prompt_tokens_details") or {}).get("cached_tokens") or None,
                  **batch} for u in usage]
     raise RuntimeError("vLLM was never idle for a whole request - no clean measurement")
+
+
+# ----------------------------------------------------------- dsgb10 (Pico)
+# Pico's DeepSeek engine (github.com/Picom-code/pico-dgx-ds4, `"engine": "dsgb10"`) publishes no
+# /metrics, and runs outside docker. Its front-end, dsfront, writes one line per finished request to its
+# log - "req N session S: prompt P (cached C), completion K, <finish>; ttft T s, R tok/s" - timed by the
+# engine side, so that line is the telemetry: read over ssh after each batch, from the log's line count
+# before it. A line that is not ours in the window throws the batch away, as run_vllm does.
+DSGB10_REQ = re.compile(r"^req \d+ session \S+: prompt (\d+) \(cached (\d+)\), completion (\d+), \S+; "
+                        r"ttft ([\d.]+) s, ([\d.]+) tok/s")
+
+
+def dsgb10_log_len(t):
+    code, out = _ssh(t, f"wc -l < {t['front_log']}")
+    return int(out.strip()) if code == 0 and out.strip().isdigit() else None
+
+
+def run_dsgb10(t, model, prompts, max_tokens, timeout=REQUEST_TIMEOUT, tries=3):
+    """len(prompts) concurrent completions against dsgb10; one result dict per stream in run_one's shape
+    plus the batch's `wall`, each from dsfront's own line for that request."""
+    for attempt in range(tries):
+        first = dsgb10_log_len(t)
+        if first is None:
+            raise RuntimeError(f"cannot read dsfront's log {t['front_log']} on {t['ssh']}")
+        n = len(prompts)
+        resps = [None] * n
+
+        def work(i):
+            try:
+                resps[i] = http_json(f"{t['api']}/v1/chat/completions", {
+                    "model": model, "messages": [{"role": "user", "content": prompts[i]}],
+                    "max_tokens": max_tokens, "stream": False}, timeout=timeout)
+            except Exception as e:
+                resps[i] = e
+
+        start = time.time()
+        threads = [threading.Thread(target=work, args=(i,)) for i in range(n)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        wall = time.time() - start
+        for r in resps:
+            if isinstance(r, Exception):
+                raise r
+        recs = []
+        for _ in range(20):
+            _, out = _ssh(t, f"tail -n +{first + 1} {t['front_log']}")
+            recs = [m for m in (DSGB10_REQ.match(ln) for ln in out.splitlines()) if m]
+            if len(recs) >= n:
+                break
+            time.sleep(0.5)
+        if len(recs) != n:
+            print(f"  another client's request landed in the window ({len(recs)} logged, {n} ours) - "
+                  + ("retrying" if attempt + 1 < tries else "giving up"))
+            continue
+        res = []
+        for m in recs:
+            p, c, k = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            ttft, rate = float(m.group(4)), float(m.group(5))
+            res.append({"output_tokens": k, "prompt_tokens": p, "cache_n": c or None,
+                        # prefill over the tokens computed, the cached ones out
+                        "prompt_tps": (p - c) / ttft if ttft else None,
+                        # dsfront's rate is completion / (total - ttft); the suite's decode covers k - 1 tokens
+                        "gen_tps": rate * (k - 1) / k if k >= 2 and rate else None,
+                        "ttft_s": ttft, "accept": None, "wall": wall})
+        return res
+    raise RuntimeError("dsgb10 was never idle for a whole batch - no clean measurement")
+
+
+def config_dsgb10(t, model):
+    """config_json for a dsgb10 target: the window, slots and engine settings from the rank-0 engine's
+    argv over ssh, the build from the checkout's commit, the weights from the target entry (the engine
+    reads its own per-rank files cut from that checkpoint), thinking measured."""
+    cfg = {"llama_swap_name": model, "suite": SUITE, "suite_name": SUITE_NAME, "suite_version": SUITE_VERSION}
+    _, argv = _ssh(t, "pgrep -af 'dsgb10_rank --rank 0' | grep -v pgrep | head -1")
+    _, front = _ssh(t, "pgrep -af 'dsfront serve' | grep -v pgrep | head -1")
+    _, rev = _ssh(t, f"git -C {t['dsgb10_repo']} rev-parse --short HEAD")
+    rev = rev.strip() or None
+    cfg["engine_name"], cfg["engine_version"] = "Pico dsgb10", rev
+    cfg["engine"] = f"Pico dsgb10 {rev or '?'} (pico-dgx-ds4)"
+    m = re.search(r"--max-ctx\s+(\d+)", argv)
+    if m:
+        cfg["ctx"] = int(m.group(1))
+    m = re.search(r"--slots\s+(\d+)", argv)
+    if m:
+        cfg["parallel"] = int(m.group(1))
+    if t.get("quant"):
+        cfg["quant"] = t["quant"]
+    if t.get("kv"):
+        cfg["cache_k"] = cfg["cache_v"] = t["kv"]
+    if t.get("source_repo"):
+        cfg["source_repo"] = t["source_repo"]
+    cfg["spec_type"] = "dspark"   # the checkpoint's own DSpark drafter, always on in dsgb10
+    cfg["vision"] = "--vision-addr" in front
+    cfg["dsgb10_settings"] = sorted(re.findall(r"--setenv\s+(\S+)", argv))
+    th = thinking_probe(t["api"], model)
+    if th:
+        cfg["thinking_default"] = th
+    return cfg
 
 
 def unwrap_shell(argv):
@@ -1444,20 +1545,30 @@ def bench_model(api, model, machine, parallel_n, ssh_host, submit, os_kind="linu
     t_box = next((t for t in TARGETS.values() if t["api"] == api), {})
     vllm = t_box.get("engine") == "vllm"
     strata = t_box.get("engine") == "strata"
+    dsgb = t_box.get("engine") == "dsgb10"
     wait_quiet(t_box)
     print("  warm-up (may include model load)...")
-    run_one(api, model, warmup_prompt(), 16)
+    if dsgb:
+        run_dsgb10(t_box, model, [warmup_prompt()], 16)
+    else:
+        run_one(api, model, warmup_prompt(), 16)
     # The hello above loads the model; it does not warm the long-prompt path. The first ~4K
     # prefill carries one-off kernel compilation / graph capture, and the 4k rung was paying
     # for it (GLM-5.3-Flash on A+B read 1,022 tok/s at 4k, ~1,600 at every deeper rung).
     print("  warm-up 2: one ~4K prompt, cache off, nothing recorded...")
     if vllm:
         run_vllm(api, model, lambda: [ladder_prompt(4)], 16, timeout=3600)
+    elif dsgb:
+        run_dsgb10(t_box, model, [ladder_prompt(4)], 16, timeout=3600)
     else:
         run_one(api, model, ladder_prompt(4), 16, cache_prompt=False, timeout=3600)
     engine = engine_of(api) if vllm else "llama-server"
-    assert_gpu(machine, ssh_host, engine if vllm else "strata" if strata else "llama-server", container=vllm)  # every model, after load, before any row
-    if vllm:
+    assert_gpu(machine, ssh_host, engine if vllm else "strata" if strata else "dsgb10_rank" if dsgb else "llama-server",
+               container=vllm)  # every model, after load, before any row
+    if dsgb:
+        launch_cmd = ""
+        cfg = config_dsgb10(t_box, model)
+    elif vllm:
         launch_cmd = ""
         cfg = config_vllm(t_box, model)
     elif strata:
@@ -1505,6 +1616,8 @@ def bench_model(api, model, machine, parallel_n, ssh_host, submit, os_kind="linu
         try:
             if vllm:
                 res = run_vllm(api, model, lambda: [ladder_prompt(target / 1000)], TG_TOKENS, timeout=3600)[0]
+            elif dsgb:
+                res = run_dsgb10(t_box, model, [prompt], TG_TOKENS, timeout=3600)[0]
             else:
                 res = run_one(api, model, prompt, TG_TOKENS, cache_prompt=False, timeout=3600)
         except Exception:
@@ -1599,6 +1712,14 @@ def bench_model(api, model, machine, parallel_n, ssh_host, submit, os_kind="linu
             try:
                 results = run_vllm(api, model, lambda: [ladder_prompt(x_depth, stream=i) for i in range(parallel_n)],
                                    TG_X, timeout=3600)
+                start = time.time() - results[0]["wall"]
+            except Exception as e:
+                results = [{"error": str(e)}] * parallel_n
+            threads = []
+        elif dsgb:
+            try:
+                results = run_dsgb10(t_box, model, [ladder_prompt(x_depth, stream=i) for i in range(parallel_n)],
+                                     TG_X, timeout=3600)
                 start = time.time() - results[0]["wall"]
             except Exception as e:
                 results = [{"error": str(e)}] * parallel_n
@@ -2358,7 +2479,7 @@ def main():
                 except SystemExit:
                     raise
                 except Exception as e:
-                    if t.get("engine") in ("vllm", "strata"):
+                    if t.get("engine") in ("vllm", "strata", "dsgb10"):
                         # No llama-swap to settle and no load to refuse: the server
                         # was already up, so a failure here is not a fit verdict.
                         print(f"  FAILED: {e} - no rows recorded for this model")
