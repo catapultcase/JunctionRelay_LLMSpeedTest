@@ -1194,7 +1194,16 @@ def config_strata(t, model):
     _, argv = _ssh(t, "pgrep -af 'strata --serve' | grep -v pgrep | head -1")
     _, ver = _ssh(t, f"{t.get('strata_bin', '$HOME/.local/bin/strata')} --version")
     m = re.search(r"strata\s+(\S+)\s+\(build\s+([^;)]+)", ver)
-    if m:
+    # The engine that runs is the argv's own binary. The launcher answers for its own install, so a run of
+    # another build (a source build of a PR, 2026-12-04) was filed under the installed release.
+    exe = argv.split()[1] if len(argv.split()) > 1 else ""
+    own = re.search(r"/(?:\.local/share/strata|components)/", exe)
+    if exe and not own:
+        _, ever = _ssh(t, f"{exe} --version")
+        e = re.search(r"strata\s+(\S+)", ever)
+        cfg["engine"] = f"Strata source build, engine {e.group(1) if e else '?'} ({exe})"
+        cfg["engine_name"], cfg["engine_version"] = "Strata", f"source {e.group(1) if e else '?'}"
+    elif m:
         cfg["engine"] = f"Strata {m.group(1)} (engine {m.group(2)})"
         cfg["engine_name"], cfg["engine_version"] = "Strata", m.group(1)
     m = re.search(r"--kv\s+(\S+)", argv)
