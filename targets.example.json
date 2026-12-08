@@ -28,5 +28,25 @@
     "split_macros": {},
     "no_offload": false,
     "preferred": null
+  },
+  "pico": {
+    "api": "http://192.0.2.30:8000",
+    "machine": "Pico",
+    "ssh": "user@192.0.2.30",
+    "hardware": "DGX Spark pair",
+    "os": "linux",
+    "engine": "dsgb10",
+    "yaml": null,
+    "model_root": null,
+    "master": "",
+    "log_cmd": "tail -120 /var/log/dsfront.log",
+    "front_log": "/var/log/dsfront.log",
+    "dsgb10_repo": "/opt/pico-dgx-ds4",
+    "source_repo": "deepseek-ai/DeepSeek-V4.1",
+    "quant": "FP8",
+    "kv": "fp8",
+    "split_macros": {},
+    "no_offload": false,
+    "preferred": null
   }
 }

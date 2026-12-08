@@ -30,6 +30,7 @@ import ssl
 import threading
 import time
 import urllib.request
+from urllib.parse import urlsplit
 from datetime import datetime, timezone
 
 # THE LAB'S BOXES live in targets.json beside this file (gitignored; JR_SPEED_TARGETS names
@@ -38,11 +39,17 @@ from datetime import datetime, timezone
 #   api           the OpenAI-compatible endpoint the bench measures
 #   machine       the JR machine name the rows post under
 #   ssh, peers    user@host of the box (and a pair's workers): GPU watts and the launch are read there
-#   os            "linux" or "win"; engine "vllm" for a container engine with no llama-swap
+#   os            "linux" or "win"
+#   engine        "vllm" for a container engine with no llama-swap, "strata" for Strata, or
+#                 "dsgb10" for Pico's DeepSeek engine; absent for llama-swap
 #   alias         optional: an id the box serves under whatever it has loaded ("box-a"). A row measured
 #                 under it is named from the weights' repo, never the alias
 #   yaml, model_root, master   llama-swap's config on the box, its model folder, and the
 #                 master copy on this machine (--gap-fill and --entries; null on a container engine)
+#   front_log     dsgb10 only: dsfront's log on the box; each request's telemetry is tailed from it
+#   dsgb10_repo   dsgb10 only: the engine checkout on the box; its git HEAD names the build
+#   source_repo, quant, kv   dsgb10 only: the checkpoint its per-rank files were cut from, that
+#                 checkpoint's quant, and the KV cache type (the engine reports neither itself)
 #   log_cmd       prints the engine's recent log over ssh. ⚠️ Tail DEEP and drop the suite's own
 #                 polling (GET /running, /v1/models, metrics/activity): within seconds of a load
 #                 failure the last 80 lines are polling noise and the cause line has scrolled away.
@@ -301,6 +308,15 @@ def running_name(serving_id):
     return _RUNNING[serving_id]
 
 
+def model_label(serving_id):
+    """running_name for the plan's header, but an alias whose launch names no weights is not
+    fatal: show no name and let bench_model run - submit() records those rows NOT POSTED."""
+    try:
+        return running_name(serving_id)
+    except RuntimeError:
+        return None
+
+
 def resolve_model_id(ids, serving_id):
     """Catalog id for a serving id, trying progressively less specific names."""
     return (ids.get(serving_id)
@@ -314,10 +330,18 @@ def resolve_model_id(ids, serving_id):
 _KEYS = {}
 
 
+def _origin(url):
+    """The exact origin of `url` - scheme, host and port - so one target's api can never
+    prefix-match another's (http://h:1 vs http://h:11)."""
+    u = urlsplit(url)
+    return (u.scheme.lower(), (u.hostname or "").lower(), u.port)
+
+
 def api_key(url):
     """The API key of the target serving `url`, when its entry names a `key_file` ON THE BOX: read
     over ssh once and held in memory only - never printed, never written."""
-    t = next((t for t in TARGETS.values() if t.get("key_file") and url.startswith(t["api"])), None)
+    origin = _origin(url)
+    t = next((t for t in TARGETS.values() if t.get("key_file") and _origin(t["api"]) == origin), None)
     if not t:
         return None
     if t["api"] not in _KEYS:
@@ -1181,6 +1205,20 @@ def config_json(model, props, cmd, t_ssh=None):
     return cfg
 
 
+def _strata_launcher(exe, strata_bin):
+    """Whether the argv's binary is the installed launcher rather than another build: a bare
+    command on PATH, the launcher path itself, an installed location, or the same path with
+    $HOME expanded. Only a binary that truly differs is a source build."""
+    if not exe or exe == strata_bin:
+        return True
+    if "/" not in exe and "\\" not in exe:
+        return True
+    if re.search(r"[/\\](?:\.local[/\\]bin|\.local[/\\]share[/\\]strata|components)[/\\]", exe):
+        return True
+    expand = lambda p: os.path.expanduser(os.path.expandvars(p))
+    return expand(exe) == expand(strata_bin)
+
+
 def config_strata(t, model):
     """Strata (`"engine": "strata"`): a llama-server-shaped /props gives the window and slots; the
     engine's own argv over ssh gives the GGUF it loaded (--native), --kv and --spec; the launcher's
@@ -1192,13 +1230,13 @@ def config_strata(t, model):
     cfg = config_json(model, props, "", t["ssh"])
     cfg.pop("load_mode", None)   # config_json reads llama-server's mmap flags off a command line Strata does not have
     _, argv = _ssh(t, "pgrep -af 'strata --serve' | grep -v pgrep | head -1")
-    _, ver = _ssh(t, f"{t.get('strata_bin', '$HOME/.local/bin/strata')} --version")
+    strata_bin = t.get("strata_bin", "$HOME/.local/bin/strata")
+    _, ver = _ssh(t, f"{strata_bin} --version")
     m = re.search(r"strata\s+(\S+)\s+\(build\s+([^;)]+)", ver)
     # The engine that runs is the argv's own binary. The launcher answers for its own install, so a run of
     # another build (a source build of a PR, 2026-12-04) was filed under the installed release.
     exe = argv.split()[1] if len(argv.split()) > 1 else ""
-    own = re.search(r"/(?:\.local/share/strata|components)/", exe)
-    if exe and not own:
+    if not _strata_launcher(exe, strata_bin):
         _, ever = _ssh(t, f"{exe} --version")
         e = re.search(r"strata\s+(\S+)", ever)
         cfg["engine"] = f"Strata source build, engine {e.group(1) if e else '?'} ({exe})"
@@ -2302,6 +2340,44 @@ def interactive_pick(fleet):
     return chosen
 
 
+def bench_target(tname, t, models, args, submit, depths, mcp, ids, out_path, failed):
+    """Bench one target's plan, then write its results file. An alias whose launch names no
+    weights is not fatal: its header shows no name and submit() records its rows NOT POSTED,
+    while the other models still run."""
+    all_rows = []
+    for m in models:
+        name = model_label(m)
+        print(f"\n[{m}]" + (f" = {name}" if name else ""))
+        try:
+            all_rows.extend(bench_model(t["api"], m, t["machine"],
+                                        args.parallel, t["ssh"], submit, t["os"], depths, args.llb))
+        except SystemExit:
+            raise
+        except Exception as e:
+            if t.get("engine") in ("vllm", "strata", "dsgb10"):
+                # No llama-swap to settle and no load to refuse: the server
+                # was already up, so a failure here is not a fit verdict.
+                print(f"  FAILED: {e} - no rows recorded for this model")
+            elif args.record_refusals:
+                wait_settled(t["api"])
+                try:
+                    all_rows.extend(bench_model(t["api"], m, t["machine"],
+                                                args.parallel, t["ssh"], submit, t["os"], depths, args.llb))
+                    continue
+                except SystemExit:
+                    raise
+                except Exception as e2:
+                    record_refusal(t, m, e2, mcp, ids)
+            else:
+                print(f"  FAILED: {e} - no rows recorded for this model")
+    with open(out_path, "w") as f:
+        json.dump({"target": tname, "machine": t["machine"], "rows": all_rows,
+                   "unsubmitted": [r for r in failed if r["machine"] == t["machine"]]},
+                  f, indent=2)
+    print(f"\n{t['machine']}: {len(all_rows)} row(s) -> {out_path}")
+    return all_rows
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--target", choices=sorted(TARGETS), help="one box; omit with --all for the fleet")
@@ -2479,37 +2555,8 @@ def main():
             t = TARGETS[tname]
             print(f"\n=== {t['machine']} ({t['api']}) - {len(models)} model(s)"
                   + (", posting live over MCP" if mcp else ", dry run") + " ===")
-            all_rows = []
-            for m in models:
-                print(f"\n[{m}]" + (f" = {running_name(m)}" if running_name(m) else ""))
-                try:
-                    all_rows.extend(bench_model(t["api"], m, t["machine"],
-                                                args.parallel, t["ssh"], submit, t["os"], depths, args.llb))
-                except SystemExit:
-                    raise
-                except Exception as e:
-                    if t.get("engine") in ("vllm", "strata", "dsgb10"):
-                        # No llama-swap to settle and no load to refuse: the server
-                        # was already up, so a failure here is not a fit verdict.
-                        print(f"  FAILED: {e} - no rows recorded for this model")
-                    elif args.record_refusals:
-                        wait_settled(t["api"])
-                        try:
-                            all_rows.extend(bench_model(t["api"], m, t["machine"],
-                                                        args.parallel, t["ssh"], submit, t["os"], depths, args.llb))
-                            continue
-                        except SystemExit:
-                            raise
-                        except Exception as e2:
-                            record_refusal(t, m, e2, mcp, ids)
-                    else:
-                        print(f"  FAILED: {e} - no rows recorded for this model")
             out = os.path.join(here, "results", f"{tname}_{stamp}.json")
-            with open(out, "w") as f:
-                json.dump({"target": tname, "machine": t["machine"], "rows": all_rows,
-                           "unsubmitted": [r for r in failed if r["machine"] == t["machine"]]},
-                          f, indent=2)
-            print(f"\n{t['machine']}: {len(all_rows)} row(s) -> {out}")
+            bench_target(tname, t, models, args, submit, depths, mcp, ids, out, failed)
         if failed:
             print(f"\n⚠ {len(failed)} row(s) failed to post - they are in the outbox files.")
     finally:

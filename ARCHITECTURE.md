@@ -81,7 +81,7 @@ from the `/running` launch cmd — `n_cpu_moe` (the `--n-cpu-moe` count **plus**
 
 - ⛔ **The box must be idle.** A delta is one request's only if nothing else finished inside it; the run waits for
   idle, checks `request_success` moved by exactly its own count, and retries with a fresh salt (3 tries) otherwise.
-- `gen_tok_s` is `(tokens − 1) / decode time`; on `<depth>_xN` it is summed tokens over summed decode time, and the row's note carries the overlap factor.
+- `gen_tok_s` is `(tokens − 1) / decode time`; on `<depth>_xN` it is the mean per-stream decode rate, while `gen_tok_s_aggregate` is summed tokens over wall clock including prefill, and the row's note carries the overlap factor.
 - The top rung is cut with `/tokenize` to land under the window: vLLM refuses an over-long prompt, it does not truncate.
 - `gpu_watts_avg` on a Spark is the GPU rail only, about half the box.
 - The quant carries its publisher when the weights are not the vendor's own (`NVFP4-Mia` for
