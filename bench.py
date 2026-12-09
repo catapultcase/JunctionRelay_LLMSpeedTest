@@ -109,9 +109,12 @@ SOURCE = "LLMSpeedTest bench.py"
 #      measured inside a 4-stream test (the coding pair read "67 each / 30 total"). v4 xN
 #      cells are not comparable to v5's; JR keeps the eras apart. The depth LADDER is
 #      unchanged - only the concurrency rung moved.
+#   6  2026-12-09: `disk_read_mbs` is the counter delta over the MEASURED interval between probes,
+#      not an assumed 2 s wait, and a container probe that read no io.stat is omitted rather than
+#      posted as 0. v5's disk column is not comparable.
 SUITE = "LLMSpeedTest"
 SUITE_NAME = "JR Speed Test"   # JR shows the suite by its own name (BENCHMARK-CONTRACT.md)
-SUITE_VERSION = "5"
+SUITE_VERSION = "6"
 CORPUS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "corpus", "kubernetes")
 CORPUS_TOKENS = 51_400       # measured 2026-10-18 on GLM-5.3-Flash's tokenizer; calibrates chars/token
 DEPTHS = (4, 16, 32, 64, 128, 256)   # K tokens; the ladder
@@ -786,6 +789,14 @@ def vllm_launch(t, model):
     return [], [], None
 
 
+def _remote_arg(value, pattern=r"[\w ./\\:@+~,=-]+"):
+    """A remote-reported value as one shell token: refused unless it is plain path/name text,
+    then quoted so it can never become remote shell syntax."""
+    if not isinstance(value, str) or not value or not re.fullmatch(pattern, value):
+        return None
+    return shlex.quote(value)
+
+
 def source_repo(t, path, mounts=None):
     """The Hugging Face repo of the weights a server loaded - JR links the row by it (JR 0.9.0.272,
     sourceRepo). An HF cache path names it (models--owner--repo); any other folder carries the
@@ -806,9 +817,14 @@ def source_repo(t, path, mounts=None):
             break
     folder = host if not re.search(r"\.(gguf|safetensors)$", host, re.I) else re.split(r"[/\\][^/\\]+$", host)[0]
     if t.get("os") == "win":
+        if _remote_arg(folder) is None:
+            return None
         code, out = _ssh(t, f'type "{folder}\\.hf-repo"')
     else:
-        code, out = _ssh(t, f"cat '{folder}/.hf-repo' 2>/dev/null")
+        arg = _remote_arg(f"{folder}/.hf-repo")
+        if arg is None:
+            return None
+        code, out = _ssh(t, f"cat {arg} 2>/dev/null")
     repo = out.strip().splitlines()[0].strip() if code == 0 and out.strip() else ""
     return repo if re.fullmatch(r"[\w.-]+/[\w.-]+", repo) else None
 
@@ -843,7 +859,11 @@ def config_tensorfold(t, model):
     cfg["engine"] = "TensorFold " + (ver.group(1) if ver else "?") + (f" ({image})" if image else "")
     # The runtime as data (JR 0.9.0.266): the pages show name + version and never parse engine.
     cfg["engine_name"], cfg["engine_version"] = "TensorFold", (ver.group(1).lstrip("v") if ver else None)
-    _, lbl = _ssh(t, f"docker image inspect {image} --format '{{{{index .Config.Labels \"tf.patches\"}}}}'") if image else (1, "")
+    lbl = (1, "")
+    if image:
+        img = _remote_arg(image)
+        if img:
+            _, lbl = _ssh(t, f"docker image inspect {img} --format '{{{{index .Config.Labels \"tf.patches\"}}}}'")
     if lbl.strip():
         cfg["engine"] += f" patches {lbl.strip()}"
     if flag("--context"):
@@ -882,7 +902,8 @@ def config_tensorfold(t, model):
     elif root.startswith("/hf/") and hf:
         # DeepSeek-V4.1's recipe serves a folder of links into the HF cache (/hf/tensorfold-dsv41/<rev>/model):
         # one link names the repo (2026-10-23: its rows had posted with no quant)
-        _, ln = _ssh(t, f"readlink -f '{hf}{root[3:]}/config.json'")
+        arg = _remote_arg(f"{hf}{root[3:]}/config.json")
+        _, ln = _ssh(t, f"readlink -f {arg}") if arg else (1, "")
         m = re.search(r"models--([^/]+)--([^/]+)/", ln or "")
         if m:
             root = f"{m.group(1)}/{m.group(2)}"
@@ -901,7 +922,8 @@ def config_tensorfold(t, model):
         cfg["quant"] = q
     cfg["source_repo"] = source_repo(t, root if re.fullmatch(r"[\w.-]+/[\w.-]+", root) else (argv[2] if len(argv) > 2 else ""))
     if hf and root:
-        code, out = _ssh(t, f"du -sbL '{hf}/hub/models--{root.replace('/', '--')}/snapshots' | cut -f1")
+        arg = _remote_arg(f"{hf}/hub/models--{root.replace('/', '--')}/snapshots")
+        code, out = _ssh(t, f"du -sbL {arg} | cut -f1") if arg else (1, "")
         if code == 0 and out.strip().isdigit():
             cfg["weights_gb"] = round(int(out.strip()) / 1e9, 2)
     return cfg
@@ -1035,7 +1057,8 @@ def config_vllm(t, model):
     if not cfg.get("quant") and root.startswith("/"):
         # A local folder name may say nothing ("DeepSeek-V4-Flash-0731-native"): the checkpoint's own
         # config.json does. A vendor's checkpoint carries no publisher suffix (2026-10-10).
-        _, out = _ssh(t, f"for c in $(docker ps -q); do docker exec $c cat '{root}/config.json' 2>/dev/null && break; done")
+        arg = _remote_arg(f"{root}/config.json")
+        _, out = _ssh(t, f"for c in $(docker ps -q); do docker exec $c cat {arg} 2>/dev/null && break; done") if arg else (1, "")
         try:
             qc = json.loads(out).get("quantization_config") or {}
         except ValueError:
@@ -1045,7 +1068,8 @@ def config_vllm(t, model):
         if method in names:
             cfg["quant"] = names[method]
     if hf and root:
-        code, out = _ssh(t, f"du -sbL '{hf}/hub/models--{root.replace('/', '--')}/snapshots' | cut -f1")
+        arg = _remote_arg(f"{hf}/hub/models--{root.replace('/', '--')}/snapshots")
+        code, out = _ssh(t, f"du -sbL {arg} | cut -f1") if arg else (1, "")
         if code == 0 and out.strip().isdigit():
             cfg["weights_gb"] = round(int(out.strip()) / 1e9, 2)
     return cfg
@@ -1363,12 +1387,12 @@ class DiskSampler:
     # A container engine (vLLM, TensorFold on the Sparks): only the containers' own reads, from their
     # cgroup io.stat (world-readable). The whole disk counted a weight copy as paging: C reading FP8 off
     # its NVMe for D at 460 MB/s labelled a Flash-Next run "paged from SSD" (2026-10-10).
-    _CONTAINERS = ("for i in $(docker ps -q --no-trunc); do cat /sys/fs/cgroup/system.slice/docker-$i.scope/io.stat; done"
-                   " | grep -o 'rbytes=[0-9]*' | cut -d= -f2 | awk '{s+=$1} END {print s+0}'")
+    _CONTAINERS = ("for i in $(docker ps -q --no-trunc); do cat /sys/fs/cgroup/system.slice/docker-$i.scope/io.stat 2>/dev/null; done"
+                   " | grep -o 'rbytes=[0-9]*' | cut -d= -f2 | awk '{s+=$1; n++} END {print s+0, n+0}'")
 
     def __init__(self, ssh_host, os_kind, containers=False):
         self.ssh_host, self.os_kind, self.containers = ssh_host, os_kind, containers
-        self.samples, self._prev, self._stop = [], None, threading.Event()
+        self.samples, self._prev, self._prev_t, self._stop = [], None, None, threading.Event()
         self._t = threading.Thread(target=self._run, daemon=True)
         self._t.start()
 
@@ -1379,26 +1403,43 @@ class DiskSampler:
             capture_output=True, text=True, errors="replace", timeout=15)
         if r.returncode != 0:
             return None
-        for tok in r.stdout.split():
+        toks = r.stdout.split()
+        if self.containers and self.os_kind != "win":
+            # (bytes, io.stat lines read). No line means the cgroup path does not
+            # exist: the probe measured nothing, which is not a zero read.
+            if len(toks) < 2:
+                return None
+            try:
+                return float(toks[0]) if int(float(toks[1])) else None
+            except ValueError:
+                return None
+        for tok in toks:
             try:
                 return float(tok)
             except ValueError:
                 continue
         return None
 
+    def _record(self, v, now):
+        if v is None:
+            return
+        if self.os_kind == "win":
+            # Already a rate.
+            self.samples.append(v / 1e6)
+            return
+        # A counter: rate is the delta over the MEASURED interval between reads,
+        # not the nominal wait (each probe is its own ssh round trip).
+        if self._prev is not None and self._prev_t is not None and v >= self._prev:
+            dt = now - self._prev_t
+            if dt > 0:
+                self.samples.append((v - self._prev) / 1e6 / dt)
+        self._prev, self._prev_t = v, now
+
     def _run(self):
         while not self._stop.is_set():
             try:
                 v = self._probe()
-                if v is not None:
-                    if self.os_kind == "win":
-                        # Already a rate.
-                        self.samples.append(v / 1e6)
-                    else:
-                        # A counter: rate is the delta between samples.
-                        if self._prev is not None and v >= self._prev:
-                            self.samples.append((v - self._prev) / 1e6 / 2.0)
-                        self._prev = v
+                self._record(v, time.monotonic())
             except Exception:
                 pass
             self._stop.wait(2.0)
@@ -1415,13 +1456,22 @@ def weights_gb_via_ssh(ssh_host, path):
     if not ssh_host:
         return None
     m = re.match(r"(.*)-\d{5}-of-(\d{5})\.gguf$", path)
-    globbed = f"{m.group(1)}-*-of-{m.group(2)}.gguf" if m else path
+    if m:
+        globbed = f"{m.group(1)}-*-of-{m.group(2)}.gguf"
+        arg = _remote_arg(globbed, r"[\w ./\\:@+~,=*-]+")   # one glob, '*' allowed
+    else:
+        globbed = path
+        arg = _remote_arg(globbed)
+    if arg is None:
+        return None
     try:
+        if "/" in globbed and not globbed[1:2] == ":":
+            script = "import glob,os,sys;print(sum(os.path.getsize(f) for f in glob.glob(sys.argv[1])))"
+            cmd = f"python3 -c {shlex.quote(script)} {arg}"
+        else:
+            cmd = f'powershell -Command "(Get-ChildItem {arg} | Measure-Object -Property Length -Sum).Sum"'
         r = subprocess.run(
-            ["ssh", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", ssh_host,
-             f'python3 -c "import glob,os;print(sum(os.path.getsize(f) for f in glob.glob(r\'{globbed}\')))"'
-             if "/" in globbed and not globbed[1:2] == ":" else
-             f'powershell -Command "(Get-ChildItem \'{globbed}\' | Measure-Object -Property Length -Sum).Sum"'],
+            ["ssh", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", ssh_host, cmd],
             capture_output=True, text=True, errors="replace", timeout=30)
         b = "".join(c for c in r.stdout if c.isdigit())
         return round(int(b) / 1e9, 2) if b else None

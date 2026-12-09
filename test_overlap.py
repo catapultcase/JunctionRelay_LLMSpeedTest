@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -102,6 +103,81 @@ class DecodeOverlap(unittest.TestCase):
         dsgb = next(e for e in example.values() if e.get("engine") == "dsgb10")
         for key in ("front_log", "dsgb10_repo", "source_repo", "quant", "kv"):
             self.assertIn(key, dsgb)
+
+
+class DiskSampling(unittest.TestCase):
+    def _sampler(self, os_kind="linux", containers=False):
+        s = bench.DiskSampler.__new__(bench.DiskSampler)
+        s.ssh_host, s.os_kind, s.containers = "u@h", os_kind, containers
+        s.samples, s._prev, s._prev_t = [], None, None
+        return s
+
+    def test_rate_uses_the_measured_interval(self):
+        s = self._sampler()
+        s._record(100_000_000, 10.0)
+        s._record(300_000_000, 14.0)     # 200 MB over 4 s, not the nominal 2 s
+        s._record(800_000_000, 16.0)     # 500 MB over 2 s
+        self.assertEqual(s.samples, [50.0, 250.0])
+
+    def test_failed_container_probe_is_missing_not_zero(self):
+        s = self._sampler(containers=True)
+        with mock.patch.object(bench.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, "0 0\n", "")):
+            self.assertIsNone(s._probe())
+        with mock.patch.object(bench.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, "0 3\n", "")):
+            self.assertEqual(s._probe(), 0.0)
+        with mock.patch.object(bench.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, "123 2\n", "")):
+            self.assertEqual(s._probe(), 123.0)
+
+    def test_zero_read_on_linux_is_a_real_zero(self):
+        s = self._sampler()
+        with mock.patch.object(bench.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, "0\n", "")):
+            self.assertEqual(s._probe(), 0.0)
+
+
+class RemoteShellSafety(unittest.TestCase):
+    def test_weights_probe_refuses_a_hostile_path(self):
+        for path in ("/m/$(touch x).gguf", "/m/a'; id; '.gguf"):
+            with mock.patch.object(bench.subprocess, "run") as run:
+                self.assertIsNone(bench.weights_gb_via_ssh("u@h", path))
+                run.assert_not_called()
+
+    def test_weights_probe_passes_a_path_as_one_quoted_token(self):
+        seen = {}
+
+        def fake_run(argv, **kw):
+            seen["cmd"] = argv[-1]
+            return subprocess.CompletedProcess(argv, 0, "2000000000\n", "")
+
+        with mock.patch.object(bench.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(bench.weights_gb_via_ssh("u@h", "/m/my model.gguf"), 2.0)
+        self.assertIn("'/m/my model.gguf'", seen["cmd"])
+
+    def test_weights_probe_passes_a_split_glob_as_one_quoted_token(self):
+        seen = {}
+
+        def fake_run(argv, **kw):
+            seen["cmd"] = argv[-1]
+            return subprocess.CompletedProcess(argv, 0, "4000000000\n", "")
+
+        with mock.patch.object(bench.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(bench.weights_gb_via_ssh("u@h", "/m/model-00001-of-00005.gguf"), 4.0)
+        self.assertIn("'/m/model-*-of-00005.gguf'", seen["cmd"])
+
+    def test_weights_probe_refuses_a_hostile_split_glob(self):
+        with mock.patch.object(bench.subprocess, "run") as run:
+            self.assertIsNone(bench.weights_gb_via_ssh("u@h", "/m/$(touch x)-00001-of-00005.gguf"))
+            run.assert_not_called()
+
+    def test_source_repo_refuses_a_hostile_folder(self):
+        target = {"os": "linux", "ssh": "u@h"}
+        for path in ("/m/$(touch x)/w.gguf", "/m/a'; id; '/w.gguf"):
+            with mock.patch.object(bench, "_ssh", return_value=(0, "")) as ssh:
+                self.assertIsNone(bench.source_repo(target, path))
+                ssh.assert_not_called()
 
 
 if __name__ == '__main__':

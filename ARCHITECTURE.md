@@ -5,7 +5,7 @@ Runs from one coordinating machine, measures each box in `targets.json`, and pos
 to JR over MCP as it is measured, as **JR Speed Test** (`suite_name`; JR keeps no table of
 suite names).
 
-## The suite (version 5, 2026-10-24)
+## The suite (version 6, 2026-12-09)
 
 **Scenarios are prompt depths.** The ladder is one cold request per rung at tg128; the
 concurrency rung is its own scenario, driven long enough to overlap (v5):
@@ -24,7 +24,9 @@ v1–v2 (`shallow` / `deep` / `review` / `parallel_x4`) are retired with their h
 ladder on a private corpus; v4 swapped in a public one (`corpus/README.md`), so any lab's cells
 compare with any other's. v5 rebuilt the concurrency rung only: the ladder above is unchanged, but
 v4's `4k_x4` cells were driven at tg128 against a ~9 s prefill queue and are not comparable to
-v5's sustained `<depth>_xN` runs.
+v5's sustained `<depth>_xN` runs. v6 corrected `disk_read_mbs`: it divides by the measured
+interval between probes instead of an assumed 2 s, and a container probe that read no `io.stat`
+leaves the value out rather than posting zero. v5's disk column is not comparable.
 
 ## Setup
 
