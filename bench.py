@@ -41,7 +41,10 @@ from datetime import datetime, timezone
 #   ssh, peers    user@host of the box (and a pair's workers): GPU watts and the launch are read there
 #   os            "linux" or "win"
 #   engine        "vllm" for a container engine with no llama-swap, "strata" for Strata, or
-#                 "dsgb10" for Pico's DeepSeek engine; absent for llama-swap
+#                 "dsgb10" for Pico's DeepSeek engine; absent for llama-swap. "auto" for a box that swaps
+#                 between dsgb10 and a container engine (box-abcd): a running dsfront on the box makes the
+#                 run dsgb10, else vllm (which itself tells vLLM from TensorFold by /metrics). One entry then
+#                 serves every engine the box swaps to: keep the dsgb10 fields on it for when Pico serves.
 #   alias         optional: an id the box serves under whatever it has loaded ("box-a"). A row measured
 #                 under it is named from the weights' repo, never the alias
 #   yaml, model_root, master   llama-swap's config on the box, its model folder, and the
@@ -309,7 +312,7 @@ def running_name(serving_id):
         return None
     if serving_id not in _RUNNING:
         # dsgb10 runs its own per-rank files cut from one checkpoint: the target entry names it
-        repo = t.get("source_repo") if t.get("engine") == "dsgb10" else config_vllm(t, serving_id).get("source_repo")
+        repo = t.get("source_repo") if target_engine(t) == "dsgb10" else config_vllm(t, serving_id).get("source_repo")
         if not repo:
             raise RuntimeError(f"{serving_id} is an alias and its launch names no weights: the model running is unknown")
         _RUNNING[serving_id] = catalog_name(repo.split("/")[-1])
@@ -1678,9 +1681,10 @@ def bench_model(api, model, machine, parallel_n, ssh_host, submit, os_kind="linu
         submit(r)  # live: each row posts the moment it exists
 
     t_box = next((t for t in TARGETS.values() if t["api"] == api), {})
-    vllm = t_box.get("engine") == "vllm"
-    strata = t_box.get("engine") == "strata"
-    dsgb = t_box.get("engine") == "dsgb10"
+    eng = target_engine(t_box)
+    vllm = eng == "vllm"
+    strata = eng == "strata"
+    dsgb = eng == "dsgb10"
     wait_quiet(t_box)
     print("  warm-up (may include model load)...")
     if dsgb:
@@ -1928,6 +1932,21 @@ def _ssh(t, cmd, timeout=60):
     r = subprocess.run(["ssh", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes",
                         t["ssh"], cmd], capture_output=True, text=True, errors="replace", timeout=timeout)
     return r.returncode, r.stdout
+
+
+_ENGINE = {}   # target ssh -> what "engine": "auto" resolved to, once per run
+
+
+def target_engine(t):
+    """The target's engine: its "engine" field, or for "auto" what runs on the box now, read once a run
+    (a box does not swap engines under a run: the swap ends every request on it)."""
+    eng = (t or {}).get("engine")
+    if eng != "auto":
+        return eng
+    if t["ssh"] not in _ENGINE:
+        _, out = _ssh(t, "pgrep -x dsfront >/dev/null && echo dsgb10 || echo vllm", timeout=20)
+        _ENGINE[t["ssh"]] = "dsgb10" if out.strip() == "dsgb10" else "vllm"
+    return _ENGINE[t["ssh"]]
 
 
 def _scp(src, dst, timeout=120):
@@ -2442,7 +2461,7 @@ def bench_target(tname, t, models, args, submit, depths, mcp, ids, out_path, fai
         except SystemExit:
             raise
         except Exception as e:
-            if t.get("engine") in ("vllm", "strata", "dsgb10"):
+            if t.get("engine") in ("vllm", "strata", "dsgb10", "auto"):
                 # No llama-swap to settle and no load to refuse: the server
                 # was already up, so a failure here is not a fit verdict.
                 print(f"  FAILED: {e} - no rows recorded for this model")
@@ -2518,7 +2537,7 @@ def main():
     if args.gap_fill:
         if not (args.target and args.models):
             sys.exit("--gap-fill needs --target <box> and --models <setup ids>")
-        if TARGETS[args.target].get("engine") == "vllm":
+        if target_engine(TARGETS[args.target]) == "vllm":
             sys.exit(f"{args.target} is a vLLM box: no yaml to temp-deploy an entry on")
         plan = None
     elif args.all:
