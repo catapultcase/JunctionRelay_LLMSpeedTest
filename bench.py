@@ -1067,6 +1067,16 @@ def config_vllm(t, model):
         names = {"fp8": "FP8", "mxfp4": "MXFP4", "nvfp4": "NVFP4", "awq": "AWQ", "gptq": "GPTQ"}
         if method in names:
             cfg["quant"] = names[method]
+        elif method == "exl3":
+            # An EXL3 checkpoint behind a bare mount (/model: spark-ergo's per-rank shards) names its
+            # bits only in its config: expert_bpw for an experts-only quant (Mia's Ergo, 2.5), else bits.
+            # Spelled as quant_of spells a repo's ('EXL3-2.5bpw-Mia'), the publisher from source_repo.
+            bpw = qc.get("expert_bpw") or qc.get("bits")
+            if isinstance(bpw, (int, float)) and bpw > 0:
+                cfg["quant"] = f"EXL3-{bpw:g}bpw"
+                org = (cfg.get("source_repo") or "").split("/")[0]
+                if org and org.lower() not in VENDOR_ORGS:
+                    cfg["quant"] += "-" + re.split(r"[-_]", org)[0]
     if hf and root:
         arg = _remote_arg(f"{hf}/hub/models--{root.replace('/', '--')}/snapshots")
         code, out = _ssh(t, f"du -sbL {arg} | cut -f1") if arg else (1, "")
