@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import re
 import shlex
 import subprocess
 import tempfile
@@ -245,6 +246,82 @@ class RemoteShellSafety(unittest.TestCase):
             with mock.patch.object(bench, "_ssh", return_value=(0, "")) as ssh:
                 self.assertIsNone(bench.source_repo(target, path))
                 ssh.assert_not_called()
+
+
+class Regressions20261209(unittest.TestCase):
+    """What one box swapping engines broke on 2026-12-09, each as it happened."""
+
+    def setUp(self):
+        bench._RUNNING.clear()
+        bench._ENGINE.clear()
+
+    def test_engine_auto_asks_the_endpoint(self):
+        # A box that swaps engines keeps one target ("engine": "auto"). Detection asks only the endpoint, the
+        # way each engine's config reader does; it once looked for one install's process on the box instead.
+        def case(running, series, props, front_log):
+            bench._ENGINE.clear()
+            def http_json(url, timeout=15):
+                if url.endswith("/running") and running is not None:
+                    return running
+                if url.endswith("/props") and props is not None:
+                    return props
+                raise OSError("no answer")
+            t = {"api": "http://h:1", "engine": "auto", **({"front_log": "/f"} if front_log else {})}
+            with mock.patch.object(bench, "http_json", side_effect=http_json), \
+                 mock.patch.object(bench, "engine_of", side_effect=lambda api, default=None: series or default):
+                return bench.target_engine(t)
+        self.assertIsNone(case({"running": []}, None, None, False))
+        self.assertEqual(case(None, "vllm", None, True), "vllm")
+        self.assertEqual(case(None, "tensorfold", None, False), "vllm")
+        self.assertEqual(case(None, None, None, True), "dsgb10")
+        self.assertEqual(case(None, None, {"n_ctx": 1}, False), "strata")
+        with self.assertRaises(SystemExit):
+            case(None, None, None, False)
+        self.assertEqual(bench.target_engine({"engine": "strata"}), "strata")
+
+    def test_two_targets_with_one_alias_name_the_run_by_its_own_target(self):
+        # Two targets on one box shared its alias; the run of the second named its rows from the first
+        # (another engine's model, so the wrong name). The run's own --target answers first.
+        targets = {"first": {"api": "http://h:1", "ssh": "u@h", "alias": "box-a", "engine": "dsgb10", "source_repo": "pub/Old-Model"},
+                   "second": {"api": "http://h:1", "ssh": "u@h", "alias": "box-a", "engine": "vllm"}}
+        with mock.patch.object(bench, "TARGETS", targets), mock.patch.object(bench, "CHOSEN_TARGET", "second"), \
+             mock.patch.object(bench, "config_vllm", return_value={"source_repo": "pub/New-Model"}), \
+             mock.patch.object(bench, "catalog_name", side_effect=lambda n: n.lower()):
+            self.assertEqual(bench.running_name("box-a"), "new-model")
+
+    def test_every_config_carries_the_suite_version(self):
+        # Rows without suite_version form their own "unversioned" era on JR's Benchmarks page and compare with
+        # nothing (220 such rows were deleted on 2026-12-09). Every config the suite posts names its version.
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "bench.py")).read()
+        builders = re.findall(r'cfg = \{[^}]*"suite": SUITE[^}]*\}', src)
+        self.assertGreaterEqual(len(builders), 5)
+        for b in builders:
+            self.assertIn('"suite_version": SUITE_VERSION', b, b[:120])
+
+    def test_no_tracked_file_names_one_install(self):
+        # The suite ships to people who are not us: no tracked file names one install's machines, aliases,
+        # LAN, account or folders (as JR's HouseNamesRegression). Examples use placeholders (my-box, box-1).
+        forbidden = [r"\bbox-(?:ab|cd|abcd)\b", r"(?i)\b(?:nostromo|sevastopol|cheyenne|otago|devmachine|pris)\b",
+                     r"\b10\.168\.[0-9]+\.[0-9]+", r"\b192\.168\.10[0-9]\.[0-9]+", r"\brusty6285\b",
+                     r"(?i)\b(?:Homelab_Code|JunctionRelay_Build_Scripts|weyland_llms)\b", r"\bspark-ergo(?:-r[0-9])?\b"]
+        here = os.path.dirname(os.path.abspath(__file__))
+        try:
+            files = subprocess.run(["git", "ls-files"], cwd=here, capture_output=True, text=True, check=True).stdout.split()
+        except (OSError, subprocess.CalledProcessError):
+            self.skipTest("no git checkout")
+        me = os.path.basename(__file__)
+        hits = []
+        for f in files:
+            if f == me:
+                continue
+            try:
+                text = open(os.path.join(here, f), encoding="utf-8").read()
+            except (UnicodeDecodeError, OSError):
+                continue
+            for i, line in enumerate(text.splitlines(), 1):
+                if any(re.search(p, line) for p in forbidden):
+                    hits.append(f"{f}:{i}: {line.strip()[:120]}")
+        self.assertEqual(hits, [], "\n".join(hits[:40]))
 
 
 if __name__ == '__main__':

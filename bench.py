@@ -8,8 +8,8 @@ model an opencode agent is riding can go down mid-run without consequence.
 
     python3 bench.py                      # interactive: pick from what the fleet serves
     python3 bench.py --all                # every model on every reachable box
-    python3 bench.py --target pris        # one box, all its models
-    python3 bench.py --target pris --models qwen3.8-27b-128k-q4   # exact set
+    python3 bench.py --target my-box        # one box, all its models
+    python3 bench.py --target my-box --models qwen3.8-27b-128k-q4   # exact set
     python3 bench.py ... --dry-run        # measure only, post nothing
     python3 bench.py ... --quick          # rungs 4k, 32k, 128k (--depths 4,32 for a custom set)
 
@@ -153,7 +153,7 @@ def jr_ssl_context():
 
 def jr_credentials():
     """(url, Authorization header) for JR's MCP, in one place per box: an explicit
-    JR_MCP_URL + JR_MCP_TOKEN wins, else openclaw's lab-dev entry (otago), else this
+    JR_MCP_URL + JR_MCP_TOKEN wins, else openclaw's lab-dev entry (the coordinator), else this
     machine's own OpenCode client config's junction-relay entry (fw13). The token is
     never printed; it goes straight into the request header."""
     url, tok = os.environ.get("JR_MCP_URL"), os.environ.get("JR_MCP_TOKEN")
@@ -1172,7 +1172,7 @@ def placement_from_cmd(cmd):
     if cpu_layers:
         cfg["n_cpu_moe"] = len(cpu_layers)
     # The split across GPUs. Its ABSENCE on a multi-GPU box is a real cause of
-    # OOM: cheyenne piled 18.9 GB onto its 12 GB card for want of one.
+    # OOM: desk-box piled 18.9 GB onto its 12 GB card for want of one.
     # The ubatch. It is a tuning fact that moves prefill (Flash-Next: 58 -> 332
     # tok/s from -ub 256 -> 2048), so two runs that differ only here must not
     # share a cell - JR keys on it alongside the split (2026-09-24).
@@ -1333,7 +1333,7 @@ def config_strata(t, model):
 def assert_gpu(machine, ssh_host, proc="llama-server", container=False):
     """⛔ NEVER PERMIT CPU-ONLY (Jon, 2026-08-27). llama.cpp's dynamic backend
     loader falls back to CPU SILENTLY when the CUDA backend cannot load - on
-    pris the b10639 zip shipped without the NVIDIA redist DLLs and the whole
+    win-box the b10639 zip shipped without the NVIDIA redist DLLs and the whole
     box benched on CPU while build_info looked perfect. A CPU number in the
     ledger is poison, so proof is mandatory: the serving llama-server process
     must appear in nvidia-smi's compute list on the target. No proof (including
@@ -1407,8 +1407,8 @@ class DiskSampler:
 
     This is what separates "experts live in system RAM" from "experts live on
     the SSD and are paged in every token" - two regimes an order of magnitude
-    apart that otherwise look identical in the table. Flash-Next on cheyenne
-    read 573 MB/s at 17% iowait for 4 tok/s, while coder-next in RAM on pris
+    apart that otherwise look identical in the table. Flash-Next on desk-box
+    read 573 MB/s at 17% iowait for 4 tok/s, while coder-next in RAM on win-box
     read nothing for 65.
 
     ⛔ MEASURED, not computed. It would be easy to infer paging from
@@ -1559,8 +1559,8 @@ def vram_gb_via_ssh(ssh_host):
     not the card's total. None (never a guess) when ssh or nvidia-smi fail.
 
     ⚠️ ALWAYS None ON WINDOWS. nvidia-smi under the WDDM driver model does not
-    expose per-process GPU memory and returns [N/A] for every row, so pris
-    reports no VRAM at all while cheyenne reports it fine. Checked directly on
+    expose per-process GPU memory and returns [N/A] for every row, so win-box
+    reports no VRAM at all while desk-box reports it fine. Checked directly on
     2026-08-28 - this is a driver limitation, not a broken ssh call, so do not
     go looking for it again. Since 2026-09-24 Windows targets get the figure
     from win_gpu_process_gb (the WDDM per-process counters) instead.
@@ -1568,7 +1568,7 @@ def vram_gb_via_ssh(ssh_host):
     ⛔ Do NOT substitute --query-gpu=memory.used. It works on Windows, but it is
     the WHOLE CARD including the desktop and anything else running - a different
     measurement wearing the same column heading, on a box Jon actively works on.
-    Filling the gap that way would make pris and cheyenne silently
+    Filling the gap that way would make win-box and desk-box silently
     incomparable, which is the exact failure this suite keeps having."""
     try:
         r = subprocess.run(
@@ -1724,7 +1724,7 @@ def bench_model(api, model, machine, parallel_n, ssh_host, submit, os_kind="linu
     # skipped, not refused - the window is a config fact, not a fit verdict.
     ctx = cfg.get("ctx") or 0
     # Streams no more than the server has slots: a one-slot server takes 4 requests in turn, and a row
-    # named x4 would read as concurrency it never had (Cheyenne's Strata, --parallel 1, 2026-11-28).
+    # named x4 would read as concurrency it never had (Desk-box's Strata, --parallel 1, 2026-11-28).
     if cfg.get("parallel"):
         parallel_n = min(parallel_n, int(cfg["parallel"]))
     rungs = [k for k in depths if not ctx or k * 1000 + TG_TOKENS + 512 <= ctx]
@@ -1922,7 +1922,7 @@ def bench_model(api, model, machine, parallel_n, ssh_host, submit, os_kind="linu
 #   -> temp entry on the DEPLOYED yaml only -> bench (or record wont_fit
 #   with the real load error) -> restore the master -> reload the brain.
 
-# ⚠️ errors="replace" on every subprocess that reads a box's output. Pris is
+# ⚠️ errors="replace" on every subprocess that reads a box's output. Win-box is
 # Windows and its console is not UTF-8: a single 0xe6 byte in nvidia-smi/log
 # output raised UnicodeDecodeError and killed a whole run mid-measurement
 # (2026-08-28). A mangled character in a log line is survivable; losing the run
@@ -2070,7 +2070,7 @@ def build_temp_entry(t, sid, cmd):
                 # invisible in the matrix (2026-08-28).
                 # Same tier-aware pattern as the loaded-run path below: NVFP4
                 # ships as HIGH / HIGHEST files, and a bare "NVFP4" here keyed
-                # the refusal to a row nothing else uses, so cheyenne's
+                # the refusal to a row nothing else uses, so desk-box's
                 # HIGHEST cell read "untested" over a recorded verdict (2026-09-24).
                 q = re.search(r"(NVFP4(?:-MTP)?(?:-[A-Z]+)?|(?:UD-)?I?Q\d[\w_]*|BF16|F16)", fname, re.I)
                 if q:
@@ -2122,7 +2122,7 @@ def raw_entry(t, sid, cmd):
     cmd = re.sub(r",\s*env:.*$", "", cmd.strip())
     toks = cmd.split()
     # The binary is everything up to and including the llama-server token: on
-    # pris that is a powershell wrapper (llm-run.ps1) in front of the .exe.
+    # win-box that is a powershell wrapper (llm-run.ps1) in front of the .exe.
     bi = next((i for i, tk in enumerate(toks) if "llama-server" in tk.lower()), 0)
     binary, flags = " ".join(toks[:bi + 1]), toks[bi + 1:]
     for i, tk in enumerate(flags):
@@ -2221,7 +2221,7 @@ def clean_log_line(ln):
     the engine's own 0.00.714.486-style uptime/level prefix. Absolute paths go
     too - they are storage topology, and a reason should say what failed, not
     where the file lives (2026-08-28: reasons were arriving as
-    "Aug 28 15:55:09 cheyenne llama-swap[2000]: 0.00.849 E srv load_model: ...").
+    "Aug 28 15:55:09 desk-box llama-swap[2000]: 0.00.849 E srv load_model: ...").
     """
     ln = ln.strip()
     # syslog: "Aug 28 15:55:09 host unit[123]: "
@@ -2280,7 +2280,7 @@ def record_refusal(t, sid, err, mcp, ids, cfg_hint=None):
     # llama-swap's own "upstream command exited prematurely" become a verdict -
     # that says the child process died, NOT why, and it is emitted whatever the
     # reason. On 2026-08-28 it produced a wont_fit for a config that may well
-    # run, because pris does not capture the upstream llama-server's stderr at
+    # run, because win-box does not capture the upstream llama-server's stderr at
     # all, so no real error was ever available to read.
     # The house rule is the point: a refusal with no load error in the box's own
     # logs is INCONCLUSIVE and nothing is recorded.
@@ -2585,10 +2585,10 @@ def main():
     #
     # It used to be a single global lock, on the contract's "one box at a time"
     # ethic - which turned out to be folklore for INDEPENDENT boxes. Measured
-    # 2026-08-28 on pris, qwen3.8-27b q4/f16, deep gen: 143.04 tok/s alone
-    # vs 143.64 while cheyenne was mid-run (+0.4%, inside run-to-run noise;
+    # 2026-08-28 on win-box, qwen3.8-27b q4/f16, deep gen: 143.04 tok/s alone
+    # vs 143.64 while desk-box was mid-run (+0.4%, inside run-to-run noise;
     # prefill 3,032 vs 2,969). Nothing physical is shared and speeds come from
-    # each ENGINE's own telemetry, not otago's clock, so a busy coordinator
+    # each ENGINE's own telemetry, not the coordinator's clock, so a busy coordinator
     # cannot distort a number.
     #
     # ⛔ What the ethic DOES still forbid stands: never two runs against the SAME
@@ -2615,7 +2615,7 @@ def main():
         # models_link_benchmarks attaches it later).
         cfg = json.loads(r["configJson"] or "{}")
         # Served under the box's alias: the weights name the model, and a row whose weights
-        # cannot be read is not posted at all (a run posted as 'box-cd', 2026-11).
+        # cannot be read is not posted at all (a run posted as 'box-2', 2026-11).
         aliased = r["model"] in {t.get("alias") for t in TARGETS.values()}
         if aliased and not cfg.get("source_repo"):
             print(f"    !! NOT POSTED: {r['model']} is an alias and the launch names no weights - {r['metric']} {r['scenario']} stays in the outbox")

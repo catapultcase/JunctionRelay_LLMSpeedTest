@@ -36,7 +36,7 @@ leaves the value out rather than posting zero. v5's disk column is not comparabl
 | Targets | `targets.json` beside `bench.py` (gitignored; `JR_SPEED_TARGETS` names another path). Copy `targets.example.json`; the fields are explained above `load_targets()` in `bench.py` |
 | Engines | llama-swap in front of llama-server, or a container engine (vLLM, TensorFold) with Prometheus `/metrics`, set as `"engine": "vllm"`; or Strata, `"engine": "strata"` (llama-server-shaped `/props` and timings; setup from its argv and `strata --version` over ssh) |
 | API key | `"key_file"`: the key's path on the box, read over ssh into memory and sent as a Bearer header |
-| Ledger | JR's MCP endpoint: `JR_MCP_URL` + `JR_MCP_TOKEN`, else the `lab-dev` server in `~/.openclaw/openclaw.json` (otago), else the box's own OpenCode client config's `junction-relay` entry (fw13) |
+| Ledger | JR's MCP endpoint: `JR_MCP_URL` + `JR_MCP_TOKEN`, else the `lab-dev` server in `~/.openclaw/openclaw.json` (the coordinator), else the box's own OpenCode client config's `junction-relay` entry (fw13) |
 
 ## Running
 
@@ -157,7 +157,7 @@ that collides with a served name gets a suffix (`-ram37`); the row key ignores t
 - **The log must be tailed deep and stripped of the suite's own polling** before the
   cause of a failure is read — within seconds of a failure the last 200 lines are
   `/running` polls (2026-08-28, both boxes: real OOMs recorded as nothing).
-- **cheyenne logs to the journal**, not `/opt/llm/logs` (empty). Reading the empty dir
+- **desk-box logs to the journal**, not `/opt/llm/logs` (empty). Reading the empty dir
   made every refusal there INCONCLUSIVE (2026-08-28).
 - **`/props` does not report speculation** (`draft-mtp` shows `speculative.types: none`
   on b10360 and b10639) — read the launch cmd.
@@ -167,14 +167,14 @@ that collides with a served name gets a suffix (`-ram37`); the row key ignores t
 - **A pin to CPU is offload.** Counting `--n-cpu-moe` alone filed a 37-in-RAM placement as
   27 and a name-pinned one as all-in-VRAM (2026-09-24).
 - **The `--n-cpu-moe` cliff is silent** — sweep down until throughput collapses, back off
-  one (Flash-Next on pris: 30.06 tok/s at 29, 7.69 at 28). `--load-mode none` is required
+  one (Flash-Next on win-box: 30.06 tok/s at 29, 7.69 at 28). `--load-mode none` is required
   with it (mmap + CPU pins collapses prefill, 2026-08-15).
-- **`errors="replace"` on every subprocess read** — pris's console is not UTF-8 and one
+- **`errors="replace"` on every subprocess read** — win-box's console is not UTF-8 and one
   byte killed a run (2026-08-28).
 - **Windows boxes page silently**: `vram_shared_gb` ≥ 0.8 GB on a no-offload setup is
   a regime of its own (0.65 GB full speed, 1.1 GB −35% gen, 4.9 GB −93%).
-- **Concurrent runs on different boxes do not interfere** (pris 143.04 alone vs 143.64
-  with cheyenne mid-run, 2026-08-28); a second run on the same box does.
+- **Concurrent runs on different boxes do not interfere** (win-box 143.04 alone vs 143.64
+  with desk-box mid-run, 2026-08-28); a second run on the same box does.
 - **A deep rung can OOM the HOST, not the card.** Flash-Next (37 layers pinned in RAM) at the
   256k rung was killed by the kernel OOM killer and took llama-swap down; systemd restarted
   it and the preload restored the daily (2026-09-25). The ladder survives it: the rung is
@@ -188,13 +188,13 @@ that collides with a served name gets a suffix (`-ram37`); the row key ignores t
 - **A kill is not a restore.** `pkill -9` on a bench skips its `finally`: the temp entries
   stay deployed and the daily is not reloaded. Stop a run with SIGINT and wait, then check
   the box's yaml against the snapshot. And match the TARGET in the pattern
-  (`bench.py --target pris`) - an interpreter-path pattern killed the other box's run
+  (`bench.py --target my-box`) - an interpreter-path pattern killed the other box's run
   (2026-09-25).
-- **Update the masters' copy before trusting it.** A stale clone restored pris without its
+- **Update the masters' copy before trusting it.** A stale clone restored win-box without its
   Swift entry (2026-09-25); pull it first, and the pre-run snapshot is what goes back regardless.
 - **Restore what was there, not "the master".** A master path went
   away on 2026-09-22 and the restore would have thrown, leaving every temp entry deployed.
   The pre-run snapshot is the thing to put back.
-- **The first pris run took five uploads** because each contract field was rediscovered
+- **The first win-box run took five uploads** because each contract field was rediscovered
   from the dashboard source after the previous upload failed to render. The contract is
   the interface; read it first.
