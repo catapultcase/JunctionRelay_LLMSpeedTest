@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -78,6 +79,72 @@ class DecodeOverlap(unittest.TestCase):
             cfg = bench.config_strata(target, "model")
         self.assertIn("Strata 1.2.3", cfg["engine"])
         self.assertNotIn("source build", cfg["engine"])
+
+    def _strata_target(self, strata_bin, argv_line):
+        target = {"api": "http://h:1", "ssh": "u@h", "engine": "strata",
+                  "strata_bin": strata_bin}
+
+        def fake_ssh(t, cmd, timeout=60):
+            if "printf" in cmd:
+                return 0, "/home/bench"
+            if "pgrep" in cmd:
+                return 0, argv_line
+            if "--version" in cmd:
+                return 0, "strata 1.2.3 (build abcdef; linux)\n"
+            if "readlink" in cmd:
+                parts = shlex.split(cmd)
+                paths = [parts[i + 1] for i, p in enumerate(parts) if p == "--"]
+                return 0, "\n".join(paths) + "\n"
+            return 0, ""
+
+        return target, fake_ssh
+
+    def test_config_strata_expands_home_on_the_target(self):
+        target, fake_ssh = self._strata_target(
+            "$HOME/strata/current/strata",
+            "123 /home/bench/strata/current/strata --serve\n")
+        with mock.patch.dict(os.environ, {"HOME": "/home/coord"}), \
+             mock.patch.object(bench, "TARGETS", {"s": target}), \
+             mock.patch.object(bench, "_ssh", side_effect=fake_ssh), \
+             mock.patch.object(bench, "http_json", return_value={}):
+            cfg = bench.config_strata(target, "model")
+        self.assertIn("Strata 1.2.3", cfg["engine"])
+        self.assertNotIn("source build", cfg["engine"])
+
+    def test_config_strata_different_binary_is_still_a_source_build(self):
+        target, fake_ssh = self._strata_target(
+            "$HOME/strata/current/strata",
+            "123 /home/bench/src/strata/target/release/strata --serve\n")
+        with mock.patch.dict(os.environ, {"HOME": "/home/coord"}), \
+             mock.patch.object(bench, "TARGETS", {"s": target}), \
+             mock.patch.object(bench, "_ssh", side_effect=fake_ssh), \
+             mock.patch.object(bench, "http_json", return_value={}):
+            cfg = bench.config_strata(target, "model")
+        self.assertIn("source build", cfg["engine"])
+
+    def test_config_strata_never_uses_coordinator_home(self):
+        target = {"api": "http://h:1", "ssh": "u@h", "engine": "strata",
+                  "strata_bin": "$HOME/strata/current/strata"}
+
+        def fake_ssh(t, cmd, timeout=60):
+            if "printf" in cmd:
+                return 0, ""
+            if "pgrep" in cmd:
+                return 0, "123 /home/coord/strata/current/strata --serve\n"
+            if "--version" in cmd:
+                return 0, "strata 1.2.3 (build abcdef; linux)\n"
+            if "readlink" in cmd:
+                parts = shlex.split(cmd)
+                paths = [parts[i + 1] for i, p in enumerate(parts) if p == "--"]
+                return 0, "\n".join(paths) + "\n"
+            return 0, ""
+
+        with mock.patch.dict(os.environ, {"HOME": "/home/coord"}), \
+             mock.patch.object(bench, "TARGETS", {"s": target}), \
+             mock.patch.object(bench, "_ssh", side_effect=fake_ssh), \
+             mock.patch.object(bench, "http_json", return_value={}):
+            cfg = bench.config_strata(target, "model")
+        self.assertIn("source build", cfg["engine"])
 
     def test_summary_warns_on_mixed_suite_versions(self):
         rows = [{"configJson": json.dumps({"suite_version": "5"})},

@@ -1229,18 +1229,30 @@ def config_json(model, props, cmd, t_ssh=None):
     return cfg
 
 
-def _strata_launcher(exe, strata_bin):
+def _strata_target_path(path, target_home):
+    """Expand only the target's HOME in a target-side path: $HOME, ${HOME} and a leading ~/.
+    An empty target_home leaves the path literal, so a failed probe never borrows the
+    coordinator's HOME."""
+    if not target_home:
+        return path
+    path = path.replace("${HOME}", target_home).replace("$HOME", target_home)
+    if path.startswith("~/"):
+        path = target_home + path[1:]
+    return path
+
+
+def _strata_launcher(exe, strata_bin, target_home):
     """Whether the argv's binary is the installed launcher rather than another build: a bare
     command on PATH, the launcher path itself, an installed location, or the same path with
-    $HOME expanded. Only a binary that truly differs is a source build."""
+    $HOME expanded. The paths are target-side, so $HOME is the target's. Only a binary that
+    truly differs is a source build."""
     if not exe or exe == strata_bin:
         return True
     if "/" not in exe and "\\" not in exe:
         return True
     if re.search(r"[/\\](?:\.local[/\\]bin|\.local[/\\]share[/\\]strata|components)[/\\]", exe):
         return True
-    expand = lambda p: os.path.expanduser(os.path.expandvars(p))
-    return expand(exe) == expand(strata_bin)
+    return _strata_target_path(exe, target_home) == _strata_target_path(strata_bin, target_home)
 
 
 def config_strata(t, model):
@@ -1260,7 +1272,18 @@ def config_strata(t, model):
     # The engine that runs is the argv's own binary. The launcher answers for its own install, so a run of
     # another build (a source build of a PR, 2026-12-04) was filed under the installed release.
     exe = argv.split()[1] if len(argv.split()) > 1 else ""
-    if not _strata_launcher(exe, strata_bin):
+    # Finding 301: the argv comes from the target, so $HOME must be the target's.
+    _, home = _ssh(t, 'printf %s "$HOME"')
+    target_home = home.strip()
+    launcher = _strata_launcher(exe, strata_bin, target_home)
+    if not launcher:
+        a = _strata_target_path(exe, target_home)
+        b = _strata_target_path(strata_bin, target_home)
+        if os.path.isabs(a) and os.path.isabs(b):
+            _, resolved = _ssh(t, f"readlink -f -- {shlex.quote(a)}; readlink -f -- {shlex.quote(b)}")
+            lines = [line for line in resolved.splitlines() if line]
+            launcher = len(lines) == 2 and lines[0] == lines[1]
+    if not launcher:
         _, ever = _ssh(t, f"{exe} --version")
         e = re.search(r"strata\s+(\S+)", ever)
         cfg["engine"] = f"Strata source build, engine {e.group(1) if e else '?'} ({exe})"
