@@ -42,9 +42,8 @@ from datetime import datetime, timezone
 #   os            "linux" or "win"
 #   engine        "vllm" for a container engine with no llama-swap, "strata" for Strata, or
 #                 "dsgb10" for Pico's DeepSeek engine; absent for llama-swap. "auto" for a box that swaps
-#                 between dsgb10 and a container engine (box-abcd): a running dsfront on the box makes the
-#                 run dsgb10, else vllm (which itself tells vLLM from TensorFold by /metrics). One entry then
-#                 serves every engine the box swaps to: keep the dsgb10 fields on it for when Pico serves.
+#                 engines: the run asks the endpoint once (target_engine) and one entry serves every engine
+#                 the box can run - give it each engine's fields (front_log for dsgb10, yaml for llama-swap).
 #   alias         optional: an id the box serves under whatever it has loaded ("box-a"). A row measured
 #                 under it is named from the weights' repo, never the alias
 #   yaml, model_root, master   llama-swap's config on the box, its model folder, and the
@@ -303,8 +302,8 @@ def running_name(serving_id):
     """The model a box is running under its alias: the catalog name of the weights its launch loaded.
     None when serving_id is no target's alias. Raises when the launch names no weights, so no suite
     posts a row under an alias (LLMSuiteKit's catalog_name calls this for every other suite)."""
-    # One box can have a target per engine it swaps between (box-abcd: Pico's dsgb10 and spark-ergo's vLLM), all
-    # under its alias: the run's own --target answers first, else the first target with the alias.
+    # One box can have a target per engine it swaps between, all under its alias: the run's own --target
+    # answers first, else the first target with the alias. ("engine": "auto" needs only one.)
     chosen = TARGETS.get(CHOSEN_TARGET) if CHOSEN_TARGET else None
     t = chosen if chosen and chosen.get("alias") == serving_id else \
         next((t for t in TARGETS.values() if t.get("alias") == serving_id), None)
@@ -1076,8 +1075,8 @@ def config_vllm(t, model):
         if method in names:
             cfg["quant"] = names[method]
         elif method == "exl3":
-            # An EXL3 checkpoint behind a bare mount (/model: spark-ergo's per-rank shards) names its
-            # bits only in its config: expert_bpw for an experts-only quant (Mia's Ergo, 2.5), else bits.
+            # An EXL3 checkpoint behind a bare mount (/model, e.g. per-rank shards) names its
+            # bits only in its config: expert_bpw for an experts-only quant, else bits.
             # Spelled as quant_of spells a repo's ('EXL3-2.5bpw-Mia'), the publisher from source_repo.
             bpw = qc.get("expert_bpw") or qc.get("bits")
             if isinstance(bpw, (int, float)) and bpw > 0:
@@ -1934,19 +1933,38 @@ def _ssh(t, cmd, timeout=60):
     return r.returncode, r.stdout
 
 
-_ENGINE = {}   # target ssh -> what "engine": "auto" resolved to, once per run
+_ENGINE = {}   # target api -> what "engine": "auto" resolved to, once per run
 
 
 def target_engine(t):
-    """The target's engine: its "engine" field, or for "auto" what runs on the box now, read once a run
-    (a box does not swap engines under a run: the swap ends every request on it)."""
+    """The target's engine: its "engine" field, or for "auto" what the endpoint answers as now, asked once a
+    run (a box does not swap engines under a run: the swap ends every request on it). Only the endpoint is
+    asked, the way each engine's own config reader already does: llama-swap answers /running; vLLM and
+    TensorFold publish their series on /metrics; dsgb10 publishes none, so a target that names its
+    front_log is dsgb10 when /metrics has no engine series; Strata answers a llama-server-shaped /props."""
     eng = (t or {}).get("engine")
     if eng != "auto":
         return eng
-    if t["ssh"] not in _ENGINE:
-        _, out = _ssh(t, "pgrep -x dsfront >/dev/null && echo dsgb10 || echo vllm", timeout=20)
-        _ENGINE[t["ssh"]] = "dsgb10" if out.strip() == "dsgb10" else "vllm"
-    return _ENGINE[t["ssh"]]
+    api = t["api"]
+    if api not in _ENGINE:
+        def answers(path):
+            try:
+                return http_json(f"{api}{path}", timeout=15)
+            except Exception:
+                return None
+        if isinstance(answers("/running"), dict) and "running" in answers("/running"):
+            found = None
+        elif engine_of(api, default=None):
+            found = "vllm"
+        elif t.get("front_log"):
+            found = "dsgb10"
+        elif isinstance(answers("/props"), dict):
+            found = "strata"
+        else:
+            raise SystemExit(f"engine auto: {api} answers as no engine the suite knows "
+                             "(no /running, no engine series on /metrics, no /props, no front_log on the target)")
+        _ENGINE[api] = found
+    return _ENGINE[api]
 
 
 def _scp(src, dst, timeout=120):
