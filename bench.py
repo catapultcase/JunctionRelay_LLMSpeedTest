@@ -293,13 +293,18 @@ def catalog_name(serving_id):
 
 
 _RUNNING = {}
+CHOSEN_TARGET = None   # main's --target: which of a box's targets names what its alias runs
 
 
 def running_name(serving_id):
     """The model a box is running under its alias: the catalog name of the weights its launch loaded.
     None when serving_id is no target's alias. Raises when the launch names no weights, so no suite
     posts a row under an alias (LLMSuiteKit's catalog_name calls this for every other suite)."""
-    t = next((t for t in TARGETS.values() if t.get("alias") == serving_id), None)
+    # One box can have a target per engine it swaps between (box-abcd: Pico's dsgb10 and spark-ergo's vLLM), all
+    # under its alias: the run's own --target answers first, else the first target with the alias.
+    chosen = TARGETS.get(CHOSEN_TARGET) if CHOSEN_TARGET else None
+    t = chosen if chosen and chosen.get("alias") == serving_id else \
+        next((t for t in TARGETS.values() if t.get("alias") == serving_id), None)
     if not t:
         return None
     if serving_id not in _RUNNING:
@@ -2519,6 +2524,8 @@ def main():
     elif args.all:
         plan = probe_fleet()
     elif args.target:
+        global CHOSEN_TARGET
+        CHOSEN_TARGET = args.target
         served = served_models(TARGETS[args.target]["api"])
         models = ([m.strip() for m in args.models.split(",")] if args.models else served)
         unknown = [m for m in models if m not in served]
